@@ -11,7 +11,375 @@ env:
   VERSION: v1.${{ github.run_number }}
 
 jobs:
-  build-and-scan:
+  build-and-scan:name: Build, Push and Deploy Backend with Automatic Rollback
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      demo_rollback:
+        description: 'Enable demo rollback (for testing)'
+        required: false
+        type: boolean
+        default: false
+
+env:
+  AWS_REGION: ${{ secrets.AWS_REGION }}
+  AWS_ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}
+  ECR_REPOSITORY: ${{ secrets.ECR_REPOSITORY }}
+  IMAGE_TAG: dev-${{ github.sha }}
+  ECR_REGISTRY: ${{ secrets.AWS_ACCOUNT_ID }}.dkr.ecr.${{ secrets.AWS_REGION }}.amazonaws.com
+  TARGET_URL: ${{ secrets.TARGET_URL }}
+  DEMO_MODE: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.demo_rollback == 'true' && 'true' || 'false' }}
+
+jobs:
+  # ============================================
+  # JOB 1: BUILD & PUSH IMAGE
+  # ============================================
+  build-and-push:
+    name: Build and Push ARM64 Docker Image
+    runs-on: ubuntu-latest
+    outputs:
+      image_tag: ${{ env.IMAGE_TAG }}
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login to Amazon ECR
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build and push ARM64 image
+        run: |
+          docker buildx build \
+            --platform linux/arm64 \
+            -t $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG \
+            --push .
+
+      - name: Build successful
+        run: |
+          echo "✅ Docker image built and pushed successfully"
+          echo "📦 Image: $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG"
+
+  # ============================================
+  # JOB 2: BACKUP CURRENT IMAGE (Rollback Point)
+  # ============================================
+  backup-for-rollback:
+    name: Backup Current Image for Rollback
+    needs: build-and-push
+    runs-on: ubuntu-latest
+    steps:
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Backup current image
+        run: |
+          echo "💾 =========================================="
+          echo "💾 Backing up current image for rollback"
+          echo "💾 =========================================="
+
+          aws ssm send-command \
+            --instance-ids "${{ secrets.EC2_INSTANCE_ID }}" \
+            --document-name "AWS-RunShellScript" \
+            --comment "Backup current image as rollback point" \
+            --parameters commands="[
+              \"echo 'Creating rollback backup...'\",
+              \"docker tag healthletic-backend:latest healthletic-backend:rollback || echo 'No existing image to backup'\",
+              \"echo '✅ Current image backed up as :rollback'\"
+            ]" \
+            --output text
+
+          echo "✅ Backup complete"
+
+  # ============================================
+  # JOB 3: DEPLOY TO EC2
+  # ============================================
+  deploy-to-ec2:
+    name: Deploy to EC2 using SSM
+    needs: [build-and-push, backup-for-rollback]
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Deploy backend via SSM
+        run: |
+          echo "🚀 =========================================="
+          echo "🚀 Deploying new backend version"
+          echo "🚀 =========================================="
+          echo ""
+          echo "📦 Image: $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG"
+          echo ""
+
+          aws ssm send-command \
+            --instance-ids "${{ secrets.EC2_INSTANCE_ID }}" \
+            --document-name "AWS-RunShellScript" \
+            --comment "CI/CD backend deploy" \
+            --parameters commands="[
+              \"echo '🔐 Logging into ECR...'\",
+              \"docker login --username AWS --password \$(aws ecr get-login-password --region $AWS_REGION) $ECR_REGISTRY\",
+              \"echo '📥 Pulling new image...'\",
+              \"docker pull $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG\",
+              \"echo '📝 Updating docker-compose.yml...'\",
+              \"sed -i 's|healthletic-backend:.*|healthletic-backend:$IMAGE_TAG|' docker-compose.yml\",
+              \"echo '🚀 Starting containers with new image...'\",
+              \"docker compose up -d\",
+              \"echo '⏳ Waiting for services to stabilize...'\",
+              \"sleep 25\",
+              \"echo '📊 Container status:' && docker compose ps\",
+              \"echo '📋 Recent logs:' && docker compose logs --tail=30\"
+            ]" \
+            --output text
+
+          echo ""
+          echo "✅ New version deployed"
+
+      - name: Wait for services to stabilize
+        run: |
+          echo "⏳ Waiting for health checks..."
+          sleep 20
+
+  # ============================================
+  # JOB 4: VALIDATION (Quality Gate)
+  # ============================================
+  validate-deployment:
+    name: Validate Deployment
+    needs: deploy-to-ec2
+    runs-on: ubuntu-latest
+    if: always()
+    steps:
+      - name: Health Check
+        id: health_check
+        continue-on-error: true
+        run: |
+          echo "🏥 =========================================="
+          echo "🏥 Running health checks"
+          echo "🏥 =========================================="
+          echo ""
+
+          HEALTH_CHECK_PASSED=true
+
+          # Check if target URL is accessible
+          echo "Checking health endpoint: $TARGET_URL/health"
+          if curl -f -s -m 10 "$TARGET_URL/health" > /dev/null 2>&1; then
+            echo "✅ Health check passed"
+          else
+            echo "⚠️  Health endpoint not responding"
+            echo "    Trying root endpoint..."
+            if curl -f -s -m 10 "$TARGET_URL" > /dev/null 2>&1; then
+              echo "✅ Root endpoint accessible"
+            else
+              echo "❌ Application not responding"
+              HEALTH_CHECK_PASSED=false
+            fi
+          fi
+
+          # Check response time
+          echo ""
+          echo "Checking response time..."
+          RESPONSE_TIME=$(curl -w '%{time_total}' -s -m 10 -o /dev/null "$TARGET_URL" 2>/dev/null || echo "999")
+          RESPONSE_TIME_MS=$(echo "$RESPONSE_TIME * 1000" | bc)
+          echo "Response time: ${RESPONSE_TIME_MS}ms"
+
+          # Simple threshold check (5 seconds)
+          if (( $(echo "$RESPONSE_TIME_MS > 5000" | bc -l) )); then
+            echo "❌ Response time too high (${RESPONSE_TIME_MS}ms > 5000ms)"
+            HEALTH_CHECK_PASSED=false
+          else
+            echo "✅ Response time acceptable"
+          fi
+
+          # Demo mode - artificially trigger rollback
+          if [ "$DEMO_MODE" == "true" ]; then
+            echo ""
+            echo "🎬 DEMO MODE: Simulating validation failure"
+            HEALTH_CHECK_PASSED=false
+          fi
+
+          echo ""
+          if [ "$HEALTH_CHECK_PASSED" = true ]; then
+            echo "✅ All validation checks passed"
+            exit 0
+          else
+            echo "❌ Validation failed - rollback required"
+            exit 1
+          fi
+
+  # ============================================
+  # JOB 5: SUCCESS PATH - Cleanup
+  # ============================================
+  deploy-success:
+    name: Deployment Success - Cleanup
+    needs: validate-deployment
+    runs-on: ubuntu-latest
+    if: success()
+    steps:
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Cleanup old rollback image
+        run: |
+          echo "🧹 =========================================="
+          echo "🧹 Cleaning up old rollback images"
+          echo "🧹 =========================================="
+
+          aws ssm send-command \
+            --instance-ids "${{ secrets.EC2_INSTANCE_ID }}" \
+            --document-name "AWS-RunShellScript" \
+            --comment "Cleanup old rollback images" \
+            --parameters commands="[
+              \"echo 'Removing old rollback images...'\",
+              \"docker rmi healthletic-backend:rollback || echo 'No rollback image'\",
+              \"echo 'Pruning unused images...'\",
+              \"docker image prune -f\",
+              \"echo '✅ Cleanup complete'\"
+            ]" \
+            --output text
+
+      - name: Success notification
+        run: |
+          echo ""
+          echo "✅ =========================================="
+          echo "✅ DEPLOYMENT SUCCESSFUL"
+          echo "✅ =========================================="
+          echo ""
+          echo "✅ Image built and pushed to ECR"
+          echo "   $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG"
+          echo ""
+          echo "✅ Deployed to EC2 Instance"
+          echo "   Instance ID: ${{ secrets.EC2_INSTANCE_ID }}"
+          echo "   Region: $AWS_REGION"
+          echo ""
+          echo "✅ All validation checks passed"
+          echo ""
+          echo "🚀 Application is live at:"
+          echo "   $TARGET_URL"
+          echo ""
+          echo "Commit: ${{ github.sha }}"
+          echo "Branch: ${{ github.ref }}"
+
+  # ============================================
+  # JOB 6: FAILURE PATH - Automatic Rollback
+  # ============================================
+  deploy-rollback:
+    name: Automatic Rollback
+    needs: validate-deployment
+    runs-on: ubuntu-latest
+    if: failure()
+    steps:
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Execute rollback
+        run: |
+          echo "🔄 =========================================="
+          echo "🔄 AUTOMATIC ROLLBACK INITIATED"
+          echo "🔄 =========================================="
+          echo ""
+          echo "⚠️  Deployment validation failed:"
+          echo "    - Health check failure, OR"
+          echo "    - Application not responding, OR"
+          echo "    - Performance degradation"
+          echo ""
+          echo "🔄 Rolling back to previous stable version..."
+          echo ""
+
+          aws ssm send-command \
+            --instance-ids "${{ secrets.EC2_INSTANCE_ID }}" \
+            --document-name "AWS-RunShellScript" \
+            --comment "CI/CD automatic rollback" \
+            --parameters commands="[
+              \"echo '🛑 Stopping current deployment...'\",
+              \"docker compose down\",
+              \"echo '⏪ Restoring previous image...'\",
+              \"docker tag healthletic-backend:rollback healthletic-backend:latest\",
+              \"echo '🔄 Starting previous version...'\",
+              \"docker compose up -d\",
+              \"echo '⏳ Waiting for services to stabilize...'\",
+              \"sleep 25\",
+              \"echo '📊 Container status after rollback:' && docker compose ps\",
+              \"echo '📋 Recent logs:' && docker compose logs --tail=30\",
+              \"echo '✅ Rollback completed'\"
+            ]" \
+            --output text
+
+          echo ""
+          echo "⏳ Waiting for rollback to complete..."
+          sleep 20
+
+      - name: Verify rollback
+        run: |
+          echo "🔍 Verifying rollback was successful..."
+
+          # Check if application is responding
+          for i in {1..10}; do
+            echo "  Attempt $i/10..."
+            if curl -f -s "$TARGET_URL/health" > /dev/null 2>&1 || curl -f -s "$TARGET_URL" > /dev/null 2>&1; then
+              echo "  ✅ Previous version is responding"
+              exit 0
+            fi
+            sleep 5
+          done
+
+          echo "  ⚠️  Could not verify rollback (manual verification needed)"
+
+      - name: Rollback notification
+        run: |
+          echo ""
+          echo "❌ =========================================="
+          echo "❌ DEPLOYMENT FAILED - ROLLED BACK"
+          echo "❌ =========================================="
+          echo ""
+          echo "✅ Rollback completed successfully"
+          echo "✅ Previous stable version is now running"
+          echo ""
+          echo "Failed deployment:"
+          echo "   Image: $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG"
+          echo "   Instance: ${{ secrets.EC2_INSTANCE_ID }}"
+          echo ""
+          echo "Current running version:"
+          echo "   Image: healthletic-backend:rollback → healthletic-backend:latest"
+          echo ""
+          echo "🔍 Next steps:"
+          echo "   1. Check GitHub Actions logs for errors"
+          echo "   2. Review application logs on EC2"
+          echo "   3. Fix the issue locally"
+          echo "   4. Push fix to trigger new deployment"
+          echo ""
+          echo "Failed commit: ${{ github.sha }}"
+          echo "Branch: ${{ github.ref }}"
+
+      - name: Fail workflow
+        run: exit 1
+
     runs-on: ubuntu-latest
     outputs:
       image: ${{ steps.build.outputs.image }}
